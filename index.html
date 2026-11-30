@@ -656,6 +656,7 @@
     <div id="foodPrepZone">
       <div class="seg"><div class="segb" id="segP" onclick="setV('people')">人員</div><div class="segb" id="segT" onclick="setV('time')">時段</div><div class="segb" id="segC" onclick="setV('cat')">分類</div></div>
       <div class="attend" id="attend"></div>
+      <div id="carryBanner" style="display:none"></div>
       <div id="batchbar" class="taskbar"></div>
       <div class="key">
         <div class="kc lk"><span class="sw2"><span>急</span><span>缺</span></span><span><div class="ku">急缺</div><div class="kn">盤點不足</div></span></div>
@@ -868,7 +869,7 @@
 <script>
 /* ====== 設定：要接 Firebase 就把 databaseURL 等填上；留空則用本機儲存 ====== */
 /* 版本號：每次改版都會更新這個數字。所有設備會自動偵測、自動載入最新版，不用手動清快取。 */
-var APP_VERSION='2026.11.10-02';
+var APP_VERSION='2026.11.30-01';
 var FIREBASE_CONFIG = {
   apiKey:"AIzaSyDoSPSDr6DfQNa7DHV9Z4xl0Dkc36kd69o",
   authDomain:"jenka-inventory.firebaseapp.com",
@@ -962,59 +963,134 @@ function clone(o){ return JSON.parse(JSON.stringify(o)); }
    今天的「今日工作」＝前一天的「明日工作(for:tmr)」原封不動搬過來（品項/負責人/時段/急缺/分鐘數全保留，僅 for 改 today、done 重置）。
    不再帶入前一天「當日臨時任務」的殘留；前一天若沒有任何明日任務，今天即空白。
    _carried3 為冪等保護：已結轉過的日子（含舊邏輯產生的）一律不再動，所以新規則只對之後新生成的日子生效。 */
+/* 換日結轉 v4（2026.11.30）：逐項比對補齊，取代「今天全空才補一次」。
+   今天的「今日工作」＝前一天「明日工作(for:tmr)」的複本（id 相同、for 改 today、done 重置）。
+   每次收到雲端資料、換日、回到畫面都會重新比對一次：
+   - 昨天排了、今天還沒有、而且今天沒被人刻意刪掉 → 自動補上（解決「先帶到一部分就鎖住、後面排的帶不過來」）
+   - 已帶過來、今天還沒人動過、也還沒完成，但昨天那筆後來又改了負責人/時段 → 跟著更新
+   - 今天被刪掉的（記在 _removedIds）不會被補回來；昨天刪掉的不會連帶刪今天（避免舊資料誤刪）
+   _carriedIds：{任務id: 帶過來當下的內容簽章}；_carryV：新版結轉已啟用的標記。 */
+var CARRY_SAVES = {};
+var FB_ONLINE = false;
+var DATA_FROM_CLOUD = false;
+function carrySig(x){ return JSON.stringify([x.name||'', x.op||'', x.owner||'', x.band||'', x.min||0, x.stock||'']); }
+function prevDayKey(t){ var keys=Object.keys(DB.days).filter(function(k){ return k<t; }).sort(); return keys[keys.length-1]; }
 function carryTasksInto(t){
   if(!DB.days[t]) return;
-  var keys=Object.keys(DB.days).filter(function(k){ return k<t; }).sort();
-  var pk=keys[keys.length-1];
-  /* 防呆：前一天分支還沒從雲端載入時，先什麼都不做、也不鎖定，等資料到齊下次再結轉。 */
+  var pk=prevDayKey(t);
   if(!(pk && DB.days[pk] && Array.isArray(DB.days[pk].tasks))){ return; }
   var td=DB.days[t];
   if(!Array.isArray(td.tasks)) td.tasks=[];
   var srcTmr=DB.days[pk].tasks.filter(function(x){ return (x['for']||'today')==='tmr'; });
-  var todayHas=td.tasks.filter(function(x){ return (x['for']||'today')==='today'; }).length;
-  /* 自癒結轉：只要「今天沒有任何今日類任務」且「昨天有明日規劃」，就(重新)把昨天的明日規劃結轉成今天。
-     這樣即使某次多裝置同步把今天的今日工作洗成空的，下次開啟會自動補回，不必手動補帶。
-     昨天若沒有明日規劃 → 今天維持空白（符合規則）。 */
-  if(todayHas===0 && srcTmr.length>0){
-    var carried=srcTmr.map(function(x){ var c={}; for(var k in x){ c[k]=x[k]; } c['for']='today'; c.done=false; return c; });
-    var keepTmr=td.tasks.filter(function(x){ return (x['for']||'today')==='tmr'; });
-    td.tasks=carried.concat(keepTmr);
+  if(!td._carriedIds||typeof td._carriedIds!=='object') td._carriedIds={};
+  if(!td._removedIds||typeof td._removedIds!=='object') td._removedIds={};
+  var cids=td._carriedIds, rids=td._removedIds, changed=false;
+  var todayList=td.tasks.filter(function(x){ return (x['for']||'today')==='today'; });
+  /* 舊版已經結轉過的日子（今天已有今日工作、但還沒有新版標記）：把現況當成起點，
+     今天已經沒有的就當作「已刪除」，不會在更新當天把早上刪掉的任務又補回來。 */
+  if(!td._carryV){
+    if(todayList.length){
+      var have={}; todayList.forEach(function(x){ have[x.id]=x; });
+      srcTmr.forEach(function(s){ if(have[s.id]) cids[s.id]=carrySig(have[s.id]); else rids[s.id]=true; });
+    }
+    td._carryV=1; changed=true;
+  }
+  var byId={}; td.tasks.forEach(function(x){ byId[x.id]=x; });
+  var added=[];
+  srcTmr.forEach(function(s){
+    if(rids[s.id]) return;
+    var cur=byId[s.id];
+    if(!cur){
+      var c={}; for(var k in s){ c[k]=s[k]; } c['for']='today'; c.done=false;
+      td.tasks.push(c); byId[c.id]=c; cids[s.id]=carrySig(s); added.push(c); changed=true;
+      return;
+    }
+    var ss=carrySig(s);
+    if(cids[s.id]!==undefined && cids[s.id]!==ss && !cur.done && carrySig(cur)===cids[s.id]){
+      ['name','op','owner','band','min','stock','cat'].forEach(function(k){ if(s[k]!==undefined) cur[k]=s[k]; });
+      cids[s.id]=ss; changed=true;
+      if(cur.owner && cur.owner!=='未指派') added.push(cur);
+    }
+  });
+  if(added.length){
     var owners=[];
-    carried.forEach(function(x){ if(x.owner && x.owner!=='未指派' && owners.indexOf(x.owner)<0) owners.push(x.owner); });
-    /* 如果這天已經有預先輸入好的上班名單（透過週總覽列提前排好），保留不覆蓋，
-       只把結轉任務的負責人「補進去」（避免漏掉），不會用結轉結果整包蓋掉你先排好的名單。 */
-    if(!Array.isArray(td.working) || !td.working.length){ td.working=owners; }
-    else { owners.forEach(function(o){ if(td.working.indexOf(o)<0) td.working.push(o); }); }
-    td._carried3=true;
-    if(useFB && fbRef && gotFirst && !SELFHEAL_DONE[t]){ SELFHEAL_DONE[t]=true; try{ save(t); }catch(e){} }   // 自癒後寫回雲端，讓兩台裝置同步（同一天只做一次）；明確指定日期 t，避免這時 DB.cur 還沒切換過來，寫錯天導致結轉沒真的存上雲端
-  } else {
-    td._carried3=true;
+    added.forEach(function(x){ if(x.owner && x.owner!=='未指派' && owners.indexOf(x.owner)<0) owners.push(x.owner); });
+    if(!Array.isArray(td.working)) td.working=[];
+    owners.forEach(function(o){ if(td.working.indexOf(o)<0) td.working.push(o); });
+  }
+  td._carried3=true;
+  /* 只在「資料確定來自雲端、而且目前連線中」才寫回，避免用這台裝置的舊資料蓋到雲端；
+     同一天同一次開啟最多寫 10 次，防止極端情況下反覆循環。 */
+  if(changed && useFB && fbRef && gotFirst && DATA_FROM_CLOUD && FB_ONLINE && (CARRY_SAVES[t]||0)<10){
+    CARRY_SAVES[t]=(CARRY_SAVES[t]||0)+1; try{ save(t); }catch(e){}
   }
 }
-/* 手動救援：把前一天的任務補帶成今天的「今日工作」（用於今日工作意外空白時）。
-   優先帶「明日工作(for:tmr)」；前一天若沒有明日規劃，改帶前一天所有任務。明日規劃不受影響。 */
-function recoverFromPrev(){
-  var t=DB.cur;
-  var keys=Object.keys(DB.days).filter(function(k){ return k<t; }).sort();
-  var pk=keys[keys.length-1];
-  if(!(pk && DB.days[pk] && Array.isArray(DB.days[pk].tasks) && DB.days[pk].tasks.length)){
-    alert('前一天（'+(pk||'找不到')+'）沒有任何任務可補帶。'); return;
-  }
-  var src=DB.days[pk].tasks;
-  var plan=src.filter(function(x){ return (x['for']||'today')==='tmr'; });
-  var pool=plan.length?plan:src;
-  var note=plan.length?('明日規劃 '+plan.length+' 項'):('前一天沒有明日規劃，改帶當日任務 '+src.length+' 項');
-  if(!confirm('要把 '+pk+' 的「'+note+'」補帶成今天的今日工作嗎？\n（今天現有的今日工作會被覆蓋，明日規劃不受影響）')) return;
-  var carried=pool.map(function(x){ var c={}; for(var k in x){ c[k]=x[k]; } c['for']='today'; c.done=false; return c; });
-  var keepTmr=(day().tasks||[]).filter(function(x){ return (x['for']||'today')==='tmr'; });
-  day().tasks=carried.concat(keepTmr);
+/* 今天還缺幾項（給工作分配頁的提示條用）：昨天排的明日工作裡，今天沒有、也不是今天刻意刪掉的 */
+function carryMissing(){
+  var t=DB.cur, td=DB.days[t]; if(!td) return {pk:null,list:[]};
+  var pk=prevDayKey(t); if(!(pk&&DB.days[pk]&&Array.isArray(DB.days[pk].tasks))) return {pk:pk,list:[]};
+  var rids=td._removedIds||{}, have={};
+  (td.tasks||[]).forEach(function(x){ if((x['for']||'today')==='today') have[x.id]=true; });
+  var plan=DB.days[pk].tasks.filter(function(x){ return (x['for']||'today')==='tmr'; });
+  return {pk:pk, plan:plan.length, list:plan.filter(function(x){ return !have[x.id] && !rids[x.id]; })};
+}
+/* 補帶的核心動作（後台按鈕、工作分配頁按鈕共用同一段，結果完全一樣）：
+   優先帶「明日工作(for:tmr)」；前一天若沒有明日規劃，改帶前一天所有任務。今天的今日工作整份換掉，明日規劃不受影響。 */
+function recoverInfo(){
+  var t=DB.cur, pk=prevDayKey(t);
+  if(!(pk && DB.days[pk] && Array.isArray(DB.days[pk].tasks) && DB.days[pk].tasks.length)) return {pk:pk, pool:[]};
+  var src=DB.days[pk].tasks, plan=src.filter(function(x){ return (x['for']||'today')==='tmr'; });
+  return {pk:pk, pool:plan.length?plan:src, isPlan:plan.length>0, note:plan.length?('明日規劃 '+plan.length+' 項'):('前一天沒有明日規劃，改帶當日任務 '+src.length+' 項')};
+}
+function doRecoverFromPrev(info){
+  var carried=info.pool.map(function(x){ var c={}; for(var k in x){ c[k]=x[k]; } c['for']='today'; c.done=false; return c; });
+  var D=day();
+  var keepTmr=(D.tasks||[]).filter(function(x){ return (x['for']||'today')==='tmr'; });
+  D.tasks=carried.concat(keepTmr);
   var owners=[];
   carried.forEach(function(x){ if(x.owner && x.owner!=='未指派' && owners.indexOf(x.owner)<0) owners.push(x.owner); });
-  day().working=owners;
+  D.working=owners;
+  /* 同步更新結轉紀錄，之後的自動比對以這次補帶的結果為準 */
+  D._carriedIds={}; D._removedIds={}; D._carryV=1;
+  if(info.isPlan) carried.forEach(function(x){ D._carriedIds[x.id]=carrySig(x); });
   save();
   boardFor='today';
-  alert('已從 '+pk+' 補帶 '+carried.length+' 項到今天的今日工作。');
+  return carried.length;
+}
+/* 後台按鈕：維持原本的確認方式 */
+function recoverFromPrev(){
+  var info=recoverInfo();
+  if(!info.pool.length){ alert('前一天（'+(info.pk||'找不到')+'）沒有任何任務可補帶。'); return; }
+  if(!confirm('要把 '+info.pk+' 的「'+info.note+'」補帶成今天的今日工作嗎？\n（今天現有的今日工作會被覆蓋，明日規劃不受影響）')) return;
+  var n=doRecoverFromPrev(info);
+  alert('已從 '+info.pk+' 補帶 '+n+' 項到今天的今日工作。');
   go('board');
+}
+/* 工作分配頁按鈕：先開確認視窗，列出會帶過來的項目 */
+function openRecoverSheet(){
+  var info=recoverInfo();
+  if(!info.pool.length){ openSheetHtml('<div class="sheet-title">從昨天補帶</div><div class="sheet-label">昨天（'+(info.pk||'找不到')+'）沒有可以補帶的工作。</div><div class="sheet-actions"><button class="b-done" onclick="closeSheet()">知道了</button></div>'); return; }
+  var nowN=(day().tasks||[]).filter(function(x){ return (x['for']||'today')==='today'; }).length;
+  var bl={pre:BNAME.pre,am:BNAME.am,mid:BNAME.mid,none:'待排'};
+  var rows=info.pool.map(function(x){ return '<div style="display:flex;align-items:center;gap:9px;padding:9px 12px;border-bottom:1px solid var(--line)"><span style="width:4px;height:16px;border-radius:2px;flex:none;background:'+bvar(x.band||'none')+'"></span><span style="flex:1;min-width:0;font-size:13.5px;font-weight:800">'+x.name+(x.op?('・'+x.op):'')+'</span><span style="font-size:11.5px;color:var(--ink2);white-space:nowrap">'+(bl[x.band]||'待排')+' · '+(x.min||0)+'分</span><span style="font-size:11.5px;font-weight:800;background:var(--tint);border-radius:7px;padding:3px 7px;white-space:nowrap">'+(x.owner||'未指派')+'</span></div>'; }).join('');
+  openSheetHtml('<div class="sheet-title">從昨天補帶</div>'
+    +'<div class="sheet-label">把 '+info.pk+' 的「'+info.note+'」帶成今天的今日工作。</div>'
+    +'<div style="margin:8px 0;max-height:42vh;overflow:auto;border:1px solid var(--line);border-radius:12px">'+rows+'</div>'
+    +'<div style="background:var(--warn-soft);border-radius:10px;padding:9px 11px;font-size:12px;color:var(--ink);line-height:1.5">今天現有的 '+nowN+' 項今日工作會被換掉（已打勾完成的也會重來）；今天上班名單會改成這些任務的負責人。明日規劃不受影響。</div>'
+    +'<div class="sheet-actions"><button class="b-close" onclick="closeSheet()">取消</button><button class="b-done" onclick="confirmRecoverSheet()">確定補帶</button></div>');
+}
+function confirmRecoverSheet(){ var info=recoverInfo(); if(!info.pool.length){ closeSheet(); return; } doRecoverFromPrev(info); closeSheet(); boardWeekDate=todayStr(); renderBoard(); }
+function renderCarryBanner(){
+  var el=document.getElementById('carryBanner'); if(!el) return;
+  var show=(boardFor==='today' && boardWeekDate===todayStr() && !selectMode);
+  var m=show?carryMissing():{list:[]};
+  if(!show || !m.list.length){ el.style.display='none'; el.innerHTML=''; return; }
+  var haveN=(day().tasks||[]).filter(function(x){ return (x['for']||'today')==='today'; }).length;
+  el.style.display='';
+  el.innerHTML='<div style="margin:10px 14px 0;background:var(--warn-soft);border:1.5px solid #E9C98A;border-radius:13px;padding:10px 12px;display:flex;align-items:center;gap:10px">'
+    +'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#9A6A12" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex:none"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg>'
+    +'<div style="flex:1;min-width:0"><div style="font-size:13px;font-weight:800;color:#6B4A0E">今天少了 '+m.list.length+' 項工作</div><div style="font-size:11.5px;color:#7A5A1E;margin-top:2px">昨天排了 '+m.plan+' 項，今天只帶到 '+haveN+' 項</div></div>'
+    +'<button onclick="openRecoverSheet()" style="flex:none;background:var(--accent);color:#fff;border:none;border-radius:10px;padding:10px 12px;font-size:12.5px;font-weight:800;white-space:nowrap;min-height:44px">從昨天補帶</button></div>';
 }
 
 /* ====== 常態任務（本週待辦，可順延）====== */
@@ -1223,7 +1299,7 @@ function applyData(v){
     var D=DB.days[dk]; D.tasks=tasksToArray(D.tasks);
     D.routine=tasksToArray(D.routine);
     D.working=workingToArray(D.working);
-    var ids={}; D.tasks.forEach(function(t){ ids[t.id]=true; }); TASK_SNAPSHOT[dk]=ids;
+    var ids={}; D.tasks.forEach(function(t){ ids[t.id]=JSON.stringify(t); }); TASK_SNAPSHOT[dk]=ids;
     var rids={}; D.routine.forEach(function(r){ rids[r.id]=true; }); ROUTINE_SNAPSHOT[dk]=rids;
     var wids={}; D.working.forEach(function(n){ wids[n]=true; }); WORKING_SNAPSHOT[dk]=wids;
     if(!D.counts||typeof D.counts!=='object') D.counts={};
@@ -1299,8 +1375,10 @@ function save(dateKey){
       if(d && DB.days[d]){
         var D=DB.days[d];
         for(var k in D){ if(k==='tasks'||k==='routine'||k==='working'||k==='counts'||k==='tuibing'||k==='stationOwner') continue; upd['days/'+d+'/'+k] = (D[k]===undefined?null:D[k]); }
+        /* 只送出「內容跟上次已知雲端版本不一樣」的任務：避免一台還沒同步的裝置隨手一存，
+           就把別台剛改好的負責人／時段整批蓋回舊的。 */
         var prevIds=TASK_SNAPSHOT[d]||{}, curIds={};
-        (D.tasks||[]).forEach(function(t){ curIds[t.id]=true; upd['days/'+d+'/tasks/'+t.id]=t; });
+        (D.tasks||[]).forEach(function(t){ var js=JSON.stringify(t); curIds[t.id]=js; if(prevIds[t.id]!==js) upd['days/'+d+'/tasks/'+t.id]=t; });
         Object.keys(prevIds).forEach(function(id){ if(!curIds[id]) upd['days/'+d+'/tasks/'+id]=null; });
         TASK_SNAPSHOT[d]=curIds;
         /* 常態任務跟一般任務比照辦理：逐筆寫入自己的 id 節點，不整包覆蓋整個 routine 陣列，
@@ -1407,7 +1485,7 @@ function load(cb){
     }
   }
   if(useFB){ try{ firebase.initializeApp(FIREBASE_CONFIG); fbRef=firebase.database().ref('jenka-shouban');
-      try{ firebase.database().ref('.info/connected').on('value', function(cs){ var el=document.getElementById('hdrCloud'); if(!el) return; var on=!!(cs&&cs.val()); el.innerHTML='<span class="cloud '+(on?'online':'offline')+'"><span class="cd"></span>'+(on?'雲端已連線':'離線')+'</span>'; }); }catch(e){}
+      try{ firebase.database().ref('.info/connected').on('value', function(cs){ FB_ONLINE=!!(cs&&cs.val()); var el=document.getElementById('hdrCloud'); if(!el) return; var on=!!(cs&&cs.val()); el.innerHTML='<span class="cloud '+(on?'online':'offline')+'"><span class="cd"></span>'+(on?'雲端已連線':'離線')+'</span>'; }); }catch(e){}
       /* 逾時保護：Firebase 連線卡住（弱網路／訊號差）時，不要讓畫面永遠空白 →
          等一段時間沒回應就先用本機資料把畫面畫出來，之後 Firebase 真的回來了會自動補上最新資料 */
       setTimeout(function(){
@@ -1421,6 +1499,7 @@ function load(cb){
       /* 持續監聽：任何裝置改了資料，這台都會即時收到並更新（不再只讀一次） */
       fbRef.on('value', function(s){
         var v=s.val();
+        DATA_FROM_CLOUD=true; FB_ONLINE=true;                         // 收得到雲端資料＝目前連線中
         if(!gotFirst){ gotFirst=true; applyData(v); done(); return; }   // 首次：初始化畫面
         if(!v) return;
         applyData(v);                                                 // 永遠先把本機資料更新成最新
@@ -1581,7 +1660,8 @@ function checkRollover(){ if(!DB||!DB.cur) return; var t=todayStr(); if(t===DB.c
   if(!DB.days[t]) DB.days[t]={working:[], counts:{}, tuibing:{}, tasks:[], stationOwner:{}};
   carryTasksInto(t);
   ensureRoutineForDate(t); carryOverdueRoutine(t); boardWeekDate=t; weekAnchor=t;
-  DB.cur=t; editCount=null; editMode=false; dtOpen=false; save();
+  DB.cur=t; editCount=null; editMode=false; dtOpen=false;
+  if(!useFB || FB_ONLINE) save(); else lsSet('jenka-shouban', JSON.stringify(DB));   // 離線時先存本機，等雲端資料回來再比對補齊
   var pc=document.querySelector('#page-count.on'); var pb=document.querySelector('#page-board.on');
   if(pc) go('count'); else if(pb) go('board'); }
 
@@ -1728,7 +1808,8 @@ function renderBatchBar(){
   if(!selectMode){
     el.className='taskbar';
     var add=(V==='people')?'<button class="tb-add" onclick="addTask()">＋ 新增任務</button>':'';
-    el.innerHTML=add+'<button class="tb-sel" onclick="toggleSelectMode()">選取多項</button>';
+    var rec=(boardFor==='today' && boardWeekDate===todayStr())?'<button class="tb-sel" onclick="openRecoverSheet()" style="gap:4px"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>從昨天補帶</button>':'';
+    el.innerHTML=add+'<button class="tb-sel" onclick="toggleSelectMode()">選取多項</button>'+rec;
     return;
   }
   var n=Object.keys(selectedIds).length;
@@ -1789,7 +1870,8 @@ function renderBoard(){ renderWeekStrip();
     else if(boardWeekDate<todayStr()){ notice.style.display=''; notice.textContent='這是已經過去的一天，下方是唯讀回顧；要看更完整的內容請到查詢頁。'; }
     else { notice.style.display=''; notice.textContent='食品備料僅能規劃到明天，這天可以先預排常態任務、上班人員，以及下方「排定備料」的負責人與叫貨參考。'; }
   }
-  if(fp){ document.getElementById('stage').innerHTML = V==='time'?renderTime():V==='people'?renderPeople():renderCat(); renderAttend(); renderSign(); renderBatchBar(); }
+  if(fp){ document.getElementById('stage').innerHTML = V==='time'?renderTime():V==='people'?renderPeople():renderCat(); renderAttend(); renderCarryBanner(); renderSign(); renderBatchBar(); }
+  else { var cb=document.getElementById('carryBanner'); if(cb) cb.style.display='none'; }
   renderRoutineCard();
   var tip=document.getElementById('boardTip'); if(tip&&selectMode) tip.textContent='選取模式：點卡片勾選／取消，選好後在下方按「指派給…」一次分給同一人'; }
 function catChip(it){ var s=taskSrc(it); var stag=s==='short'?'<span class="stag short">臨時</span>':'<span class="stag plan">排定</span>';
@@ -1905,7 +1987,7 @@ function setBand(b){ var it=byId(sheetId); it.band=b; save(); renderBoard(); ren
 function toggleLack(){ var it=byId(sheetId); if(it.stock==='out'){it.stock='ok';}else{it.stock='out'; it.band='pre';} save(); renderBoard(); renderSheet(); }
 function sheetDone(){ var it=byId(sheetId); it.done=!it.done; save(); renderBoard(); closeSheet(); }
 function delTask(){ var it=byId(sheetId); if(!it) return;
-  var t=day().tasks; for(var i=0;i<t.length;i++){ if(t[i].id===sheetId){ t.splice(i,1); break; } }
+  var t=day().tasks; for(var i=0;i<t.length;i++){ if(t[i].id===sheetId){ if((t[i]['for']||'today')==='today'){ var D0=day(); if(!D0._removedIds||typeof D0._removedIds!=='object') D0._removedIds={}; D0._removedIds[sheetId]=true; } t.splice(i,1); break; } }
   save(); closeSheet(); renderBoard(); }
 
 /* add task / send line */
@@ -2229,7 +2311,7 @@ function diagHtml(){
   }catch(e){ return '<div style="margin-top:10px;font-size:11px;color:var(--ink3)">\u8cc7\u6599\u6aa2\u67e5\u5931\u6557\uff1a'+(e&&e.message||e)+'</div>'; }
 }
 function renderSetup(){ var base = useFB ? '已連線 Firebase（jenka-shouban）。' : '目前用本機儲存（localStorage）。要多裝置同步：在程式最上方 FIREBASE_CONFIG 填入你的 Firebase 設定；要實際推 LINE：填 GAS_ENDPOINT。';
-  document.getElementById('setup').innerHTML = base + '<div style="margin-top:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:11px 13px"><span style="font-size:13px;font-weight:700;color:var(--ink)">後台密碼</span><button onclick="changeAdminPass()" style="font-size:12.5px;font-weight:700;color:var(--ink2);background:var(--tint);border:none;border-radius:8px;padding:7px 14px">更改</button></div><div style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:11px 13px"><span style="font-size:13px;font-weight:700;color:var(--ink)">從昨天補帶任務<span style="display:block;font-size:11px;font-weight:500;color:var(--ink3);margin-top:2px">今日工作意外空白時，把前一天的任務補回今天</span></span><button onclick="recoverFromPrev()" style="font-size:12.5px;font-weight:700;color:#fff;background:var(--accent);border:none;border-radius:8px;padding:7px 14px;white-space:nowrap">補帶</button></div>' + diagHtml() + '<div style="margin-top:10px;font-size:11px;color:var(--ink3);font-family:\'DM Mono\',monospace">版本 作業軸-10（查詢頁週次改為週一為起始）</div>'; }
+  document.getElementById('setup').innerHTML = base + '<div style="margin-top:12px;display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:11px 13px"><span style="font-size:13px;font-weight:700;color:var(--ink)">後台密碼</span><button onclick="changeAdminPass()" style="font-size:12.5px;font-weight:700;color:var(--ink2);background:var(--tint);border:none;border-radius:8px;padding:7px 14px">更改</button></div><div style="margin-top:10px;display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:11px 13px"><span style="font-size:13px;font-weight:700;color:var(--ink)">從昨天補帶任務<span style="display:block;font-size:11px;font-weight:500;color:var(--ink3);margin-top:2px">把今天的今日工作換成前一天的排定（工作分配頁也有同一顆）</span></span><button onclick="recoverFromPrev()" style="font-size:12.5px;font-weight:700;color:#fff;background:var(--accent);border:none;border-radius:8px;padding:7px 14px;white-space:nowrap">補帶</button></div>' + diagHtml() + '<div style="margin-top:10px;font-size:11px;color:var(--ink3);font-family:\'DM Mono\',monospace">版本 作業軸-11（換日逐項補齊＋工作分配頁補帶按鈕）</div>'; }
 
 /* ====== 後台密碼門 ====== */
 var adminUnlocked=false;
@@ -2380,6 +2462,10 @@ function init(){
   bindDrag(); setV('people'); setT('I'); go('count');
   var iac=document.getElementById('itemsAdmin'); if(iac) iac.addEventListener('pointerdown', iaPointerDown);
   setInterval(checkRollover, 60*1000);
+  /* 手機／平板從背景叫回來時立刻檢查換日，不用等一分鐘 */
+  document.addEventListener('visibilitychange', function(){ if(!document.hidden){ try{ checkRollover(); }catch(e){} } });
+  window.addEventListener('pageshow', function(){ try{ checkRollover(); }catch(e){} });
+  window.addEventListener('focus', function(){ try{ checkRollover(); }catch(e){} });
   checkForUpdate(); setInterval(checkForUpdate, 3*60*1000);
 }
 load(init);
