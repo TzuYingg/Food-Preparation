@@ -1128,7 +1128,7 @@ function carryOverdueRoutine(t){
   });
   if(moved){ save(pk); save(t); }
 }
-function toggleRoutineDone(dateStr,id){ var arr=ensureRoutineArr(dateStr); var it=arr.filter(function(x){return x.id===id;})[0]; if(!it)return; it.done=!it.done; save(dateStr); renderRoutineCard(); }
+function toggleRoutineDone(dateStr,id){ var arr=ensureRoutineArr(dateStr); var it=arr.filter(function(x){return x.id===id;})[0]; if(!it)return; it.done=!it.done; if(it.done)it.doneAt=Date.now();else delete it.doneAt; save(dateStr); renderRoutineCard(); }
 /* 順延：把這筆從今天移到明天，標記已順延；今天畫面上就不再出現 */
 function pushRoutineTomorrow(dateStr,id){ var arr=ensureRoutineArr(dateStr); var i=-1;
   for(var k=0;k<arr.length;k++){ if(arr[k].id===id){ i=k; break; } }
@@ -1985,7 +1985,7 @@ function renderSheet(){ var it=byId(sheetId); if(!it)return;
 }
 function setBand(b){ var it=byId(sheetId); it.band=b; save(); renderBoard(); renderSheet(); }
 function toggleLack(){ var it=byId(sheetId); if(it.stock==='out'){it.stock='ok';}else{it.stock='out'; it.band='pre';} save(); renderBoard(); renderSheet(); }
-function sheetDone(){ var it=byId(sheetId); it.done=!it.done; save(); renderBoard(); closeSheet(); }
+function sheetDone(){ var it=byId(sheetId); it.done=!it.done; if(it.done)it.doneAt=Date.now();else delete it.doneAt; save(); renderBoard(); closeSheet(); }
 function delTask(){ var it=byId(sheetId); if(!it) return;
   var t=day().tasks; for(var i=0;i<t.length;i++){ if(t[i].id===sheetId){ if((t[i]['for']||'today')==='today'){ var D0=day(); if(!D0._removedIds||typeof D0._removedIds!=='object') D0._removedIds={}; D0._removedIds[sheetId]=true; } t.splice(i,1); break; } }
   save(); closeSheet(); renderBoard(); }
@@ -2113,7 +2113,7 @@ function onUp(e){ document.removeEventListener('pointermove',onMove); document.r
   if(lpFired){ start=null; return; }
   if(drag){ var o=zoneUnder(e.clientX,e.clientY); if(o){ var it=byId(drag.id),p=o.split(':'); if(it){ if(p[0]==='band') it.band=p[1]; else if(p[0]==='owner') it.owner=p[1]; } }
     document.querySelectorAll('.over').forEach(function(z){z.classList.remove('over');}); drag.clone.remove(); drag=null; start=null; save(); renderBoard(); return; }
-  if(start&&!start.moved){ var t=byId(start.id); if(t){ t.done=!t.done; save(); renderBoard(); } } start=null;
+  if(start&&!start.moved){ var t=byId(start.id); if(t){ t.done=!t.done; if(t.done)t.doneAt=Date.now();else delete t.doneAt; save(); renderBoard(); } } start=null;
 }
 
 /* ====== 後台 ====== */
